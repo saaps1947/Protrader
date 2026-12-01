@@ -472,7 +472,7 @@ body{background:var(--bg);color:var(--t);font-family:-apple-system,sans-serif;mi
 
 <!-- HEADER -->
 <div class="hdr">
-  <div class="logo">PRO Trader <span class="ver">v9.2·1119c</span></div>
+  <div class="logo">PRO Trader <span class="ver">v9.2·1130a</span></div>
   <div class="sym-pick" onclick="openOv('symOv');buildSymList('')"><span id="hdrSym">NIFTY</span><span style="color:var(--m);font-size:.62rem">▾</span></div>
   <button class="auto-pill" id="autoPill" onclick="gotoAT()">● Auto OFF</button>
   <button class="gear" onclick="openSS()">⚙</button>
@@ -853,6 +853,9 @@ function _tmo(ms){ try{ return AbortSignal.timeout(ms); }catch(_){ return undefi
 // 1117c: REAL strike gaps per stock from the exchange contract list (server /strike_steps).
 // The old guess (₹1000-10000 → 50) produced strikes that don't exist for stocks listed 10/20
 // apart (HCLTECH 1350 PE, TECHM 1750 PE…): no premium, wrong journal strike, failed orders.
+// 1130a: stock signals wait (max 3 min after page load) until real gaps are loaded, so a freshly
+// restarted worker doesn't score stocks on the 50/10/5 price guess (BAJAJFINSV 1850 PE, real gap 20).
+var _ssLoaded=false, _PAGE_T0=Date.now();
 function _applyStrikeSteps(steps){
   if(!steps) return 0; var n=0;
   (SD.stk||[]).concat(SD.com||[]).forEach(function(s){
@@ -860,6 +863,7 @@ function _applyStrikeSteps(steps){
     s.step=st; n++;
     var px=s.px||s._lastPx||0; if(px>0) s.atm=Math.round(px/st)*st;
   });
+  if(n>0) _ssLoaded=true;
   return n;
 }
 function loadStrikeSteps(){
@@ -1447,25 +1451,25 @@ function _doFetchFromServer(){
     var crude=SD.com.filter(function(s){return s.sym==="CRUDEOIL";})[0];
     if(crude&&crude.px>0&&crude.px<500){
       crude.px=Math.round(crude.px*usdInr);crude.chg=Math.round(crude.chg*usdInr);
-      var cStep=50;crude.atm=Math.round(crude.px/cStep)*cStep;crude.step=cStep;
+      var cStep=crude.step||50;crude.atm=Math.round(crude.px/cStep)*cStep;crude.step=cStep;
     }
     var gold=SD.com.filter(function(s){return s.sym==="GOLD";})[0];
     if(gold&&gold.px>0&&gold.px<5000){
       gold.px=Math.round(gold.px*usdInr/31.1*10);gold.chg=Math.round(gold.chg*usdInr/31.1*10);
-      var gStep=100;gold.atm=Math.round(gold.px/gStep)*gStep;gold.step=gStep;
+      var gStep=gold.step||500;gold.atm=Math.round(gold.px/gStep)*gStep;gold.step=gStep;
     }
     var silver=SD.com.filter(function(s){return s.sym==="SILVER";})[0];
     if(silver&&silver.px>0&&silver.px<500){
       // Yahoo SI=F is $/troy_oz -> MCX quotes ₹/kg (1 troy oz = 31.1035g)
       var sf=usdInr*1000/31.1035;
       silver.px=Math.round(silver.px*sf);silver.chg=Math.round(silver.chg*sf);
-      var sStep=100;silver.atm=Math.round(silver.px/sStep)*sStep;silver.step=sStep;
+      var sStep=silver.step||1000;silver.atm=Math.round(silver.px/sStep)*sStep;silver.step=sStep;
     }
     var natgas=SD.com.filter(function(s){return s.sym==="NATURALGAS";})[0];
     if(natgas&&natgas.px>0&&natgas.px<50){
       // Yahoo NG=F is $/mmBtu -> MCX quotes ₹/mmBtu directly (currency only)
       natgas.px=Math.round(natgas.px*usdInr*100)/100;natgas.chg=Math.round(natgas.chg*usdInr*100)/100;
-      var nStep=5;natgas.atm=Math.round(natgas.px/nStep)*nStep;natgas.step=nStep;
+      var nStep=natgas.step||5;natgas.atm=Math.round(natgas.px/nStep)*nStep;natgas.step=nStep;
     }
     // Fetch OI for current symbol only (background fetches happen via startOIFetch)
     fetchOI(CS.sym);
@@ -2333,7 +2337,9 @@ function localSigs(){
   var nseClosingWindow = minsNow >= 900 && minsNow <= 930;
   var mktClosed = !isOpen();
 
+  var _ssWait = !_ssLoaded && (Date.now()-_PAGE_T0) < 180000;
   allS().forEach(function(s){
+    if(_ssWait && SD.stk.indexOf(s)>=0) return;   // 1130a: stocks wait for real strike gaps
     // Use last known price — don't skip just because server is sleeping
     var px=s.px||s._lastPx||0;
     if(px>0&&!s._lastPx)s._lastPx=px; // cache last known price
@@ -6656,7 +6662,7 @@ window.onload=function(){
   // to Render's logs, so searching them for FRONTEND_BUILD shows which index.html
   // the worker is actually running. Added because a stale frontend (old tabs,
   // old bugs) was live with no way to tell from inside the app.
-  try{console.log("[FRONTEND_BUILD] "+"1119c"+" (no Backtest tab in this build)");}catch(e){}
+  try{console.log("[FRONTEND_BUILD] "+"1130a"+" (no Backtest tab in this build)");}catch(e){}
   try{setTimeout(loadStrikeSteps,800);setInterval(loadStrikeSteps,30*60000);}catch(e){} // 1117c: real stock strike gaps
   try{registerServiceWorker();}catch(e){} // sets up push notification capability, if supported
   try{setTimeout(fetchSysStatus,2000);setInterval(function(){if(!document.hidden)fetchSysStatus();},120000);
