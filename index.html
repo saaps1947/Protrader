@@ -472,7 +472,7 @@ body{background:var(--bg);color:var(--t);font-family:-apple-system,sans-serif;mi
 
 <!-- HEADER -->
 <div class="hdr">
-  <div class="logo">PRO Trader <span class="ver">v9.2·1130a</span></div>
+  <div class="logo">PRO Trader <span class="ver">v9.2·1205a</span></div>
   <div class="sym-pick" onclick="openOv('symOv');buildSymList('')"><span id="hdrSym">NIFTY</span><span style="color:var(--m);font-size:.62rem">▾</span></div>
   <button class="auto-pill" id="autoPill" onclick="gotoAT()">● Auto OFF</button>
   <button class="gear" onclick="openSS()">⚙</button>
@@ -1091,6 +1091,9 @@ function _tradeEntryMs(e){var t=e&&e.ts?Date.parse(e.ts):NaN;return isNaN(t)?nul
 var FINAL_TRADE_STATUSES = {SL_HIT:1,T2_HIT:1,TIME_EXIT:1,MANUAL:1,CLOSED:1};
 function _isClosedTrade(x){return !!FINAL_TRADE_STATUSES[x.status];}
 function _isLiveTrade(x){return x.status==="OPEN"||x.status==="T1_HIT";}
+// 1205a: three separate journal tracks that never dedup, flip-close or block each other:
+// "real" (HIGH signals), "med" (index MEDIUM 80%+ paper trades), "fut" (strong-close overnight paper).
+function _jTier(x){return x&&x.timeframe==="PaperFut"?"fut":(x&&x.source==="paper_med"?"med":"real");}
 // ── SHARED JOURNAL SYNC (audit) ─────────────────────────────────────────────
 // Supabase is the one journal. Before this, each device only ever showed the
 // trades IT had logged — the phone couldn't see anything the always-on worker
@@ -1137,7 +1140,7 @@ function _mergeServerJournal(rows){
   rows.forEach(function(r){
     if(!r||!r.id||!r.sym)return;
     var srv=_rowToEntry(r); srvById[r.id]=srv;
-    var k=srv.sym+"|"+srv.bias; if(srv.timeframe!=="PaperFut") (srvBySymBias[k]=srvBySymBias[k]||[]).push(srv);
+    var k=srv.sym+"|"+srv.bias+"|"+_jTier(srv); if(srv.timeframe!=="PaperFut") (srvBySymBias[k]=srvBySymBias[k]||[]).push(srv);
     var loc=byId[r.id];
     if(!loc){SIGNAL_LOG.push(srv);byId[r.id]=srv;res.added++;return;}
     var rs=_STATUS_RANK[srv.status]||0, rl=_STATUS_RANK[loc.status]||0;
@@ -1153,7 +1156,7 @@ function _mergeServerJournal(rows){
   SIGNAL_LOG=SIGNAL_LOG.filter(function(e){
     if(srvById[e.id]||e.timeframe==="Manual"||e.timeframe==="PaperFut")return true;
     var em=_tradeEntryMs(e); if(em===null)return true;
-    var dup=(srvBySymBias[e.sym+"|"+e.bias]||[]).some(function(x){var xm=Date.parse(x.ts);
+    var dup=(srvBySymBias[e.sym+"|"+e.bias+"|"+_jTier(e)]||[]).some(function(x){var xm=Date.parse(x.ts);
       return _istDateKey(xm)===_istDateKey(em) && (_isLiveTrade(x)||Math.abs(xm-em)<=90*60000);});
     if(dup){res.dropped++;return false;}
     // Push up only entries inside the sync window, and only once per session.
@@ -3939,12 +3942,12 @@ function processScan(sigs){
     // If the premium fetch fails, the signal still displays normally with
     // its technical levels as a fallback — it simply doesn't get
     // auto-journaled that cycle, rather than journal a wrong number.
-    if(sig.urgency==="HIGH" && sig.confidence>=82 && sig.strike && sig.optType){
-      _journalDiag.attempted++;
+    if(_journalsSig(sig)){
+      if(sig.urgency==="HIGH") _journalDiag.attempted++;
       (function(sigRef){
         fetchRealPremium(sigRef.sym, sigRef.strike, sigRef.optType, function _onPrem(prem, _premWhy){
           if(!prem || !prem.premium){
-            _journalDiag.premiumFailed++;
+            if(sigRef.urgency==="HIGH") _journalDiag.premiumFailed++;
             // 1023e: one retry 45s later so the trade can still reach the
             // journal with its real premium (the push below goes out now).
             if(!sigRef._premRetry){
@@ -4016,6 +4019,12 @@ function processScan(sigs){
           sigRef.rr = "1:"+(rewardPct/riskPct).toFixed(2);
           sigRef.premiumTradingsymbol = prem.tradingsymbol;
           sigRef.premiumExpiry = prem.expiry;
+          if(sigRef.urgency!=="HIGH"){   // 1205a: index MEDIUM 80%+ → separate paper track, no diag counters
+            try{ var _jm=autoLogPaperMed(sigRef); if(!(_jm&&_jm.ok)&&_jm&&_jm.reason&&_jm.reason.indexOf("Already open")<0) console.log("[PaperMed] "+sigRef.sym+": "+_jm.reason); }catch(_){}
+            _sendIngestSignal(sigRef);
+            try{renderFeed();}catch(e){}
+            return;
+          }
           try{
             var _jr = autoLogSignal(sigRef);
             if(_jr && _jr.ok){ _journalDiag.succeeded++; }
@@ -4099,7 +4108,7 @@ function processScan(sigs){
         }
       }
     }
-    if(!(sig.urgency==="HIGH" && sig.confidence>=82 && sig.strike && sig.optType)){
+    if(!_journalsSig(sig)){
       _sendIngestSignal(sig);
     }
   });
@@ -4155,7 +4164,7 @@ function _activeTradeSigs(){
   // still watches it for a real SL/target close. This only stops the feed
   // from showing two cards for one symbol.
   var candidates = SIGNAL_LOG.filter(function(e){
-    return (e.status==="OPEN"||e.status==="T1_HIT") && e.timeframe!=="PaperFut" &&
+    return (e.status==="OPEN"||e.status==="T1_HIT") && _jTier(e)==="real" &&
            !allSigs.some(function(a){return a.sym===e.sym;});
   });
   candidates.sort(function(a,b){return (Date.parse(b.ts)||0)-(Date.parse(a.ts)||0);}); // most recent first
@@ -4444,10 +4453,11 @@ function renderFeed(){
     // Looks up SIGNAL_LOG for the most recent OPEN or T1_HIT entry matching
     // this card's symbol AND bias (so a NEW bearish card doesn't show a
     // stale bullish trade's status). Computes live P&L from current price.
-    var activeTrade = SIGNAL_LOG.filter(function(e){
+    var _act = SIGNAL_LOG.filter(function(e){
       return e.sym===sig.sym && e.bias===sig.bias &&
-             (e.status==="OPEN"||e.status==="T1_HIT");
-    })[0];
+             (e.status==="OPEN"||e.status==="T1_HIT") && _jTier(e)!=="fut";
+    });
+    var activeTrade = _act.filter(function(e){return _jTier(e)==="real";})[0] || _act[0];   // 1205a: a real trade wins over a MEDIUM paper one
     var liveStatusHtml = "";
     if(activeTrade && activeTrade.entry_px){
       // FIX: was `s.px || activeTrade.entry_px` — s.px is the UNDERLYING's
@@ -5006,7 +5016,7 @@ function sigCheck(sig){
   var m=istMinsNow();
   if(isSymMCX(sig.sym)){ if(m<555||m>1350) r.push("Outside MCX entry window (09:15–22:30)"); }
   else if(m<570||m>870) r.push("Outside entry window (09:30–14:30)");
-  var opp=SIGNAL_LOG.filter(function(x){return (x.status==="OPEN"||x.status==="T1_HIT")&&x.sym===sig.sym&&x.bias!==sig.bias&&x.timeframe!=="PaperFut";})[0];
+  var opp=SIGNAL_LOG.filter(function(x){return (x.status==="OPEN"||x.status==="T1_HIT")&&x.sym===sig.sym&&x.bias!==sig.bias&&_jTier(x)==="real";})[0];
   if(opp) r.push("Opposite trade still open on "+sig.sym);
   var g=riskGateFor(sig.sym); if(!g.allowed) r.push("Daily limit: "+g.reasons.join("; "));
   out.pass=!r.length; return out;
@@ -5211,6 +5221,28 @@ function renderRiskPanel(){
   else {el.style.color="var(--g)";el.textContent="🟢 Auto allowed. "+cnt;}
 }
 
+// 1205a (Mahesh, 5 Dec): index signals rarely reach HIGH (4 closed index trades in 12 days), so the
+// live score can't judge the index side. The always-on WORKER now also journals index MEDIUM
+// signals at 80%+ as PAPER trades (source "paper_med"): same premium levels, stops, targets and
+// expiry exits as real ones, scored on their own line, never pushed, never counted toward the
+// daily limits, never used by Execute/Auto (sigCheck still requires HIGH).
+var PAPER_MED_ON = true, PAPER_MED_MIN_CONF = 80;
+function _isPaperMedSig(sig){
+  return PAPER_MED_ON && !!window.IS_WORKER && !!sig && sig.urgency==="MEDIUM" && (sig.confidence||0)>=PAPER_MED_MIN_CONF &&
+         _IDX4.indexOf(sig.sym)>=0 && !!sig.strike && !!sig.optType && !sig._noTrade;
+}
+function _journalsSig(sig){
+  if(sig && sig.urgency==="HIGH" && sig.confidence>=82 && sig.strike && sig.optType) return true;
+  if(!_isPaperMedSig(sig)) return false;
+  // skip the premium lookup when this sym+bias already has a live MEDIUM paper trade
+  return !SIGNAL_LOG.some(function(x){return _jTier(x)==="med" && x.sym===sig.sym && x.bias===sig.bias && _isLiveTrade(x);});
+}
+function autoLogPaperMed(sig){
+  if(!_isPaperMedSig(sig)) return {ok:false, reason:"Not an index MEDIUM 80%+ signal"};
+  if(!_journalSyncedOnce && (Date.now()-_appStartTs)<30000) return {ok:false, reason:"Waiting for journal sync"};
+  var m=istMinsNow(); if(m<570||m>870) return {ok:false, reason:"Outside entry window (09:30–14:30)"};   // same window as sigCheck
+  return _writeJournal(sig, "paper_med");
+}
 function autoLogSignal(sig){
   // Guard 1: only auto-fire the journal for HIGH conviction signals.
   // Manual execute (logSignalEntry, below) intentionally skips this guard —
@@ -5301,8 +5333,9 @@ function _writeJournal(sig, source){
   // Guard 4: DEDUP — same symbol + same direction already active.
   // This is the check that was completely absent from the manual path.
   var todaySig = new Date().toLocaleDateString('en-IN');
+  var _newTier = source==="paper_med" ? "med" : "real";   // 1205a: MEDIUM paper trades are a separate track
   var recentSame = SIGNAL_LOG.filter(function(x){
-    if(x.sym!==sig.sym||x.bias!==sig.bias||x.timeframe==="PaperFut") return false;   // paper trades are separate
+    if(x.sym!==sig.sym||x.bias!==sig.bias||_jTier(x)!==_newTier) return false;   // paper trades are separate
     if(x.status==="OPEN"||x.status==="T1_HIT") return true; // always block if still active
     var xDate = x.ts ? new Date(x.ts).toLocaleDateString('en-IN') : "";
     return xDate===todaySig && x.status!=="SL_HIT";
@@ -5312,13 +5345,22 @@ function _writeJournal(sig, source){
   // Guard 5: if opposite direction is still ACTIVE for same symbol → auto-close it.
   // T1_HIT counts as active — it's derisked to breakeven, not closed.
   SIGNAL_LOG.forEach(function(x){
-    if(x.sym===sig.sym && x.bias!==sig.bias && (x.status==="OPEN"||x.status==="T1_HIT") && x.timeframe!=="PaperFut"){
+    if(x.sym===sig.sym && x.bias!==sig.bias && (x.status==="OPEN"||x.status==="T1_HIT") && _jTier(x)===_newTier){
       var wasStatus = x.status;
+      // 1205a: close at the OLD contract's own live premium. This used to be entryPx — the NEW
+      // signal's premium (the opposite option), so every flip-close P&L was meaningless.
+      // No live price for the old contract → VOID (excluded from stats), never a guess.
+      var _flipPx = (x.strike&&x.optType) ? getLivePremiumCached(x.sym, x.strike, x.optType, _tExp(x)) : null;
+      if(!(_flipPx>0)){
+        _voidTrade(x, "Direction flipped to "+sig.bias+" (was "+wasStatus+") — no live price for "+x.strike+x.optType+", excluded from stats");
+        return;
+      }
       x.status  = "MANUAL";
       x.outcome = "MANUAL";
       x.exitTime= istDateTime();
-      x.exit_px = entryPx;
-      x.notes   = "Auto-closed: direction flipped to "+sig.bias+" (was "+wasStatus+")";
+      x.exit_px = Math.round(_flipPx*100)/100;
+      x.shadow  = x.shadow||{}; x.shadow.flip={px:x.exit_px, at:new Date().toISOString()};
+      x.notes   = "Auto-closed: direction flipped to "+sig.bias+" (was "+wasStatus+") at ₹"+x.exit_px;
       delete _sigFirstSeen[x.sym+x.bias]; _saveSigFirstSeen();
       if(x.entry_px&&x.exit_px){
         // FIX: found via systematic review — same backwards direction bug
@@ -5370,6 +5412,9 @@ function _writeJournal(sig, source){
     exit_px: null, pnl: null, outcome: null, exitTime: null, notes: ""
   };
   if(sig._und) entry.shadow={und:{entry:sig._und.entry,sl:sig._und.sl,t1:sig._und.t1,t2:sig._und.t2,at:entry.ts}};
+  // 1205a: keep the ORIGINAL stop — sl_px is moved to entry at T1, which used to erase the trade's
+  // real risk, so the live score could not measure any T2 winner or breakeven exit.
+  entry.shadow=entry.shadow||{}; entry.shadow.sl0={px:slPx, at:entry.ts};
   if(sig.premiumExpiry){ entry.shadow=entry.shadow||{}; entry.shadow.opt_expiry=sig.premiumExpiry;
     if(sig.premiumTradingsymbol) entry.shadow.opt_ts=sig.premiumTradingsymbol; }
   SIGNAL_LOG.unshift(entry);
@@ -5527,19 +5572,21 @@ function checkSignalLevels(){
       var slBreached = px<=e.sl_px;
       if(slBreached){
         var wasT1=e._t1Hit; // capture before overwriting anything below
-        e.status="SL_HIT"; e.exit_px=e.sl_px; e.exitTime=istDateTime();
-        var diff=e.sl_px-e.entry_px; // always negative — sl_px is always below entry
+        // 1205a: fill at the price actually seen when it's below the stop (a gap through the stop,
+        // common on overnight holds) — booking exactly the stop price flattered every gapped loss.
+        e.status="SL_HIT"; e.exit_px=Math.round(Math.min(e.sl_px, px)*100)/100; e.exitTime=istDateTime();
+        var diff=e.exit_px-e.entry_px;
         e.pnl=Math.round(diff*lotSize);
         // A post-T1 breakeven stop closes at ~0 P&L, not a real loss —
         // label it distinctly so journal/setup-performance stats don't
         // misreport a risk-free stop-out as a LOSS (that would corrupt
         // exactly the win-rate numbers this app is built to track).
         e.outcome = wasT1 ? "BREAKEVEN" : "LOSS";
-        e.notes=(e.notes||"")+" | Auto-detected: "+(wasT1?"breakeven stop":"SL")+" hit at ₹"+e.sl_px;
+        e.notes=(e.notes||"")+" | Auto-detected: "+(wasT1?"breakeven stop":"SL")+" ₹"+e.sl_px+" hit, filled at ₹"+e.exit_px;
         allSigs=allSigs.filter(function(a){return !(a.sym===e.sym&&a.bias===e.bias);});
         delete _sigFirstSeen[e.sym+e.bias]; _saveSigFirstSeen(); // trade closed — clear its "first seen" stamp
         toast(wasT1?"⚪ Breakeven Stop — "+e.sym:"🔴 SL Hit — "+e.sym,
-              e.trade+" auto-closed at ₹"+e.sl_px,wasT1?"ty":"tr");
+              e.trade+" auto-closed at ₹"+e.exit_px,wasT1?"ty":"tr");
         ingestJournalEntry(e);
         changed=true; return;
       }
@@ -5928,19 +5975,34 @@ function exportJ(){
 // 1119c — LIVE SCORE BY SIGNAL TYPE: every journaled signal is a paper trade; this is the honest
 // running score (average R after costs) that decides, with data, what may ever be traded for real.
 var LIVE_SCORE_MIN_TRADES = 30, OPT_COST_FRAC = 0.03;   // ~3% of premium round trip (spread + charges)
+// 1205a: risk = entry − ORIGINAL stop (shadow.sl0). sl_px is moved to entry at T1, and the old
+// version therefore dropped every T2 winner and breakeven exit (140 of 466 trades on 4 Dec).
+// Trades logged before 1205a have no sl0: their risk is estimated on the unfavourable side
+// (largest risk the app's level rules allow: min(40% of premium, (T1−entry)/1.2)), so legacy
+// winners are never overstated.
+function _origRisk(e){
+  var en=+e.entry_px, sl0=e.shadow&&e.shadow.sl0&&+e.shadow.sl0.px, sl=+e.sl_px;
+  if(sl0>0&&en>sl0) return en-sl0;
+  if(sl>0&&en>sl) return en-sl;
+  var t1=+e.t1_px, t2=+e.t2_px; if(!(en>0&&t1>en)) return null;
+  var r=Math.min(0.40*en,(t1-en)/VOL_MIN_RR); if(t2>t1&&t2<2*en-1e-9) r=Math.min(r,2*(t2-t1));
+  return Math.max(r,VOL_SL_MIN_PCT/100*en);
+}
 function _tradeR(e){
-  var en=+e.entry_px, sl=+e.sl_px, ex=+e.exit_px;
-  if(!(en>0&&sl>0&&ex>0&&en>sl)) return null;
-  return (ex-en)/(en-sl) - OPT_COST_FRAC*en/(en-sl);
+  var en=+e.entry_px, ex=+e.exit_px, risk=_origRisk(e);
+  if(!(en>0&&ex>0&&risk>0)) return null;
+  if(e.status==="MANUAL" && !(e.shadow&&e.shadow.flip)) return null;   // pre-1205a flip-close: exit price was the other option's
+  return (ex-en)/risk - OPT_COST_FRAC*en/risk;
 }
 function _liveScoreHtml(){
   var closed=SIGNAL_LOG.filter(_isClosedTrade), live=SIGNAL_LOG.filter(_isLiveTrade), groups={};
   function add(k,e,isOpen){ var g=groups[k]=groups[k]||{n:0,wins:0,sumR:0,nR:0,pts:0,pnl:0,open:0,paper:false};
     if(isOpen){g.open++;return;}
-    g.n++; if((e.pnl||0)>0) g.wins++; g.pnl+=(e.pnl||0);
-    if(e.timeframe==="PaperFut"){ g.paper=true; g.pts+=(+e.exit_px - +e.entry_px)||0; }
-    else { var r=_tradeR(e); if(r!==null){g.sumR+=r;g.nR++;} } }
+    if(e.timeframe==="PaperFut"){ g.n++; if((e.pnl||0)>0) g.wins++; g.pnl+=(e.pnl||0); g.paper=true; g.pts+=(+e.exit_px - +e.entry_px)||0; return; }
+    var r=_tradeR(e); if(r===null) return;          // unscorable rows are not counted at all
+    g.n++; if(r>0) g.wins++; g.pnl+=(e.pnl||0); g.sumR+=r; g.nR++; }
   function keysOf(e){ if(e.timeframe==="PaperFut") return ["📝 Index strong-close overnight (paper)"];
+    if(_jTier(e)==="med") return ["📝 Index MEDIUM 80%+ (paper)", "Index MEDIUM paper · "+(e.strategy||e.setupKey||"Other")];
     var seg=_segOf(e.sym)+(_segOf(e.sym)==="Stock"?" (watch-only)":"");
     return ["All "+seg, seg+" · "+(e.strategy||e.setupKey||"Other")]; }
   closed.forEach(function(e){keysOf(e).forEach(function(k){add(k,e,false);});});
@@ -6662,7 +6724,7 @@ window.onload=function(){
   // to Render's logs, so searching them for FRONTEND_BUILD shows which index.html
   // the worker is actually running. Added because a stale frontend (old tabs,
   // old bugs) was live with no way to tell from inside the app.
-  try{console.log("[FRONTEND_BUILD] "+"1130a"+" (no Backtest tab in this build)");}catch(e){}
+  try{console.log("[FRONTEND_BUILD] "+"1205a"+" (no Backtest tab in this build)");}catch(e){}
   try{setTimeout(loadStrikeSteps,800);setInterval(loadStrikeSteps,30*60000);}catch(e){} // 1117c: real stock strike gaps
   try{registerServiceWorker();}catch(e){} // sets up push notification capability, if supported
   try{setTimeout(fetchSysStatus,2000);setInterval(function(){if(!document.hidden)fetchSysStatus();},120000);
